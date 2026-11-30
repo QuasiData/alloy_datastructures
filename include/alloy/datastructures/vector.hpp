@@ -1,14 +1,16 @@
 #pragma once
 #include "alloy/core/core.hpp"
+#include "alloy/core/assert.hpp"
 #include "alloy/core/lifetime.hpp"
 
+#include "alloy/alloc/asan.hpp"
 #include "alloy/alloc/allocator.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <compare>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
@@ -107,6 +109,7 @@ struct vector {
             const auto count = range_count(first, last);
             allocate(count);
 
+            asan_growth_guard annotation(*this, count);
             construction_guard guard(data_);
             auto source = iterator_source<InputIt>{std::move(first)};
             construct_from(guard, source, count);
@@ -145,8 +148,12 @@ struct vector {
             take_storage(other);
         } else {
             allocate(other.len_);
-            append_relocate(other.data_, other.len_);
+            {
+                asan_growth_guard annotation(*this, other.len_);
+                append_relocate(other.data_, other.len_);
+            }
             if constexpr (alloy::is_trivially_relocatable<value_type>) {
+                other.asan_resize(other.len_, 0);
                 other.len_ = 0;
             }
             other.clear();
@@ -246,7 +253,7 @@ struct vector {
     }
 
     [[nodiscard]] auto operator[](this auto& self, size_type pos) noexcept -> decltype(auto) {
-        assert(pos < self.len_);
+        ALLOY_ASSERT(pos < self.len_);
         return self.begin()[pos];
     }
 
@@ -258,12 +265,12 @@ struct vector {
     }
 
     [[nodiscard]] auto front(this auto& self) noexcept -> decltype(auto) {
-        assert(self.len_ != 0);
+        ALLOY_ASSERT(self.len_ != 0);
         return (*self.begin());
     }
 
     [[nodiscard]] auto back(this auto& self) noexcept -> decltype(auto) {
-        assert(self.len_ != 0);
+        ALLOY_ASSERT(self.len_ != 0);
         return self.begin()[self.len_ - 1];
     }
 
@@ -301,6 +308,9 @@ struct vector {
 
     void clear() noexcept {
         destroy_n(data_, len_);
+
+        asan_resize(len_, 0);
+
         len_ = 0;
     }
 
@@ -368,8 +378,12 @@ struct vector {
             return *grow_emplace(len_, std::forward<Args>(args)...);
         }
 
+        asan_growth_guard annotation(*this, len_ + 1);
+
         auto* slot = data_ + len_;
+
         alloy::construct_at(slot, std::forward<Args>(args)...);
+
         ++len_;
         return *slot;
     }
@@ -387,9 +401,13 @@ struct vector {
     }
 
     void pop_back() noexcept {
-        assert(len_ != 0);
+        ALLOY_ASSERT(len_ != 0);
+
+        alloy::destroy_at(data_ + len_ - 1);
+
+        asan_resize(len_, len_ - 1);
+
         --len_;
-        alloy::destroy_at(data_ + len_);
     }
 
     template<class... Args>
@@ -513,8 +531,11 @@ struct vector {
     auto erase(const_iterator pos) -> iterator
         requires details::vector::shiftable<value_type>
     {
-        assert(pos != cend());
-        return erase(pos, pos + 1);
+        const auto idx = index_of(pos);
+
+        ALLOY_ASSERT(idx < len_);
+
+        return erase(ptr_at(idx), ptr_at(idx + 1));
     }
 
     auto erase(const_iterator first, const_iterator last) -> iterator
@@ -522,7 +543,7 @@ struct vector {
     {
         const auto idx = index_of(first);
         const auto finish = index_of(last);
-        assert(idx <= finish);
+        ALLOY_ASSERT(idx <= finish);
 
         const auto count = finish - idx;
         if (count == 0) {
@@ -546,6 +567,7 @@ struct vector {
         if constexpr (!alloy::is_trivially_relocatable<value_type>) {
             destroy_n(data_ + len_ - count, count);
         }
+        asan_resize(len_, len_ - count);
         len_ -= count;
         return data_ + idx;
     }
@@ -556,6 +578,31 @@ private:
     pointer data_ = nullptr;
     size_type len_ = 0;
     size_type cap_ = 0;
+
+    struct asan_growth_guard {
+        vector& owner;
+        size_type accessible;
+
+        explicit asan_growth_guard(vector& owner, size_type required) noexcept
+            : owner(owner)
+            , accessible(required) {
+            ALLOY_ASSERT(required >= owner.len_);
+            ALLOY_ASSERT(required <= owner.cap_);
+
+            owner.asan_resize(owner.len_, accessible);
+        }
+
+        asan_growth_guard(const asan_growth_guard&) = delete;
+        asan_growth_guard(asan_growth_guard&&) = delete;
+
+        auto operator=(const asan_growth_guard&) -> asan_growth_guard& = delete;
+
+        auto operator=(asan_growth_guard&&) -> asan_growth_guard& = delete;
+
+        ~asan_growth_guard() {
+            owner.asan_resize(accessible, owner.len_);
+        }
+    };
 
     struct construction_guard {
         pointer data;
@@ -628,11 +675,67 @@ private:
         }
     };
 
+    static constexpr size_type storage_alignment =
+        asan::enabled ? std::max(alignof(value_type), asan::granule) : alignof(value_type);
+
+    [[nodiscard]] static constexpr auto storage_bytes(size_type capacity) noexcept -> size_type {
+        const auto bytes = capacity * sizeof(value_type);
+
+        if constexpr (asan::enabled) {
+            constexpr auto mask = asan::granule - 1;
+            return (bytes + mask) & ~mask;
+        } else {
+            return bytes;
+        }
+    }
+
+    [[nodiscard]] auto asan_end() const noexcept -> void* {
+        return reinterpret_cast<std::byte*>(data_) + storage_bytes(cap_);
+    }
+
+    void asan_resize(size_type old_size, size_type new_size) noexcept {
+        if constexpr (asan::enabled) {
+            ALLOY_ASSERT(old_size <= cap_);
+            ALLOY_ASSERT(new_size <= cap_);
+
+            if (data_ && old_size != new_size) {
+                asan::annotate_contiguous_container(data_, asan_end(), ptr_at(old_size), ptr_at(new_size));
+            }
+        }
+    }
+
+    void asan_initialize() noexcept {
+        if constexpr (asan::enabled) {
+            if (data_) {
+                asan::annotate_contiguous_container(data_, asan_end(), asan_end(), data_);
+            }
+        }
+    }
+
+    void asan_release() noexcept {
+        if constexpr (asan::enabled) {
+            if (data_) {
+                asan::annotate_contiguous_container(data_, asan_end(), ptr_at(len_), asan_end());
+            }
+        }
+    }
+
+    [[nodiscard]] auto invariants_hold() const noexcept -> bool {
+        return len_ <= cap_ && cap_ <= max_capacity() && (data_ == nullptr) == (cap_ == 0);
+    }
+
     [[nodiscard]] static constexpr auto max_capacity() noexcept -> size_type {
-        return static_cast<size_type>(std::numeric_limits<difference_type>::max()) / sizeof(value_type);
+        constexpr auto max = static_cast<size_type>(std::numeric_limits<difference_type>::max());
+
+        if constexpr (asan::enabled) {
+            return (max & ~(asan::granule - 1)) / sizeof(value_type);
+        } else {
+            return max / sizeof(value_type);
+        }
     }
 
     [[nodiscard]] auto checked_size(size_type extra) const -> size_type {
+        ALLOY_ASSERT(len_ <= max_capacity());
         if (extra > max_capacity() - len_) [[unlikely]] {
             throw std::length_error("vector capacity overflow");
         }
@@ -640,6 +743,9 @@ private:
     }
 
     [[nodiscard]] auto recommended_growth_capacity(size_type required) const -> size_type {
+        ALLOY_ASSERT(invariants_hold());
+        ALLOY_ASSERT(required >= len_);
+
         if (required > max_capacity()) [[unlikely]] {
             throw std::length_error("vector capacity overflow");
         }
@@ -666,6 +772,7 @@ private:
     }
 
     [[nodiscard]] auto ptr_at(size_type idx) const noexcept -> pointer {
+        ALLOY_ASSERT(idx <= cap_);
         return idx == 0 ? data_ : data_ + idx;
     }
 
@@ -677,11 +784,18 @@ private:
     }
 
     [[nodiscard]] auto index_of(const_iterator pos) const noexcept -> size_type {
-        if (pos == data_) {
+        ALLOY_ASSERT(invariants_hold());
+
+        if (pos == data_)
             return 0;
-        }
-        assert(contains_address(pos) || pos == end());
-        return static_cast<size_type>(pos - data_);
+
+        ALLOY_ASSERT(contains_address(pos) || pos == end());
+
+        const auto idx = static_cast<size_type>(pos - data_);
+
+        ALLOY_ASSERT(idx <= len_);
+
+        return idx;
     }
 
     [[nodiscard]] auto allocators_compatible(const vector& other) const noexcept -> bool {
@@ -689,7 +803,7 @@ private:
     }
 
     void allocate(size_type capacity) {
-        assert(data_ == nullptr && len_ == 0 && cap_ == 0);
+        ALLOY_ASSERT(data_ == nullptr && len_ == 0 && cap_ == 0);
 
         if (capacity == 0) {
             return;
@@ -698,15 +812,19 @@ private:
             throw std::length_error("vector capacity overflow");
         }
 
-        const auto bytes = capacity * sizeof(value_type);
-        auto* raw = alloc_.allocate(bytes, alignof(value_type));
+        const auto bytes = storage_bytes(capacity);
+        auto* raw = alloc_.allocate(bytes, storage_alignment);
         if (!raw) [[unlikely]] {
             throw std::bad_alloc{};
         }
+        ALLOY_ASSERT(reinterpret_cast<std::uintptr_t>(raw) % storage_alignment == 0);
 
         auto* storage = ::new (raw) std::byte[bytes];
         data_ = reinterpret_cast<pointer>(storage);
         cap_ = capacity;
+
+        asan_initialize();
+        ALLOY_ASSERT(invariants_hold());
     }
 
     void reset_state() noexcept {
@@ -716,7 +834,11 @@ private:
     }
 
     void take_storage(vector& other) noexcept {
-        assert(data_ == nullptr && len_ == 0 && cap_ == 0);
+        ALLOY_ASSERT(this != &other);
+        ALLOY_ASSERT(data_ == nullptr && len_ == 0 && cap_ == 0);
+        ALLOY_ASSERT(other.invariants_hold());
+        ALLOY_ASSERT(allocators_compatible(other));
+
         data_ = other.data_;
         len_ = other.len_;
         cap_ = other.cap_;
@@ -724,7 +846,11 @@ private:
     }
 
     void replace_with(vector& other) noexcept {
-        assert(allocators_compatible(other));
+        ALLOY_ASSERT(this != &other);
+        ALLOY_ASSERT(invariants_hold());
+        ALLOY_ASSERT(other.invariants_hold());
+        ALLOY_ASSERT(allocators_compatible(other));
+
         destroy_and_dealloc();
         take_storage(other);
     }
@@ -738,10 +864,15 @@ private:
     }
 
     void destroy_and_dealloc() noexcept {
+        ALLOY_ASSERT(invariants_hold());
         if (data_) {
             destroy_n(data_, len_);
-            alloc_.deallocate(data_, cap_ * sizeof(value_type), alignof(value_type));
+
+            asan_release();
+
+            alloc_.deallocate(data_, storage_bytes(cap_), storage_alignment);
         }
+
         reset_state();
     }
 
@@ -809,7 +940,7 @@ private:
     }
 
     void append_transfer(pointer src, size_type count) {
-        assert(count <= cap_ - len_);
+        ALLOY_ASSERT(count <= cap_ - len_);
         construction_guard guard(ptr_at(len_));
         transfer_n(guard, src, count);
         len_ += count;
@@ -818,7 +949,7 @@ private:
 
     void append_relocate(pointer src, size_type count) {
         if constexpr (alloy::is_trivially_relocatable<value_type>) {
-            assert(count <= cap_ - len_);
+            ALLOY_ASSERT(count <= cap_ - len_);
             alloy::relocate_n(ptr_at(len_), src, count);
             len_ += count;
         } else {
@@ -827,16 +958,21 @@ private:
     }
 
     void append_copy(const_pointer src, size_type count) {
-        assert(count <= cap_ - len_);
+        ALLOY_ASSERT(count <= cap_ - len_);
+
+        asan_growth_guard annotation(*this, len_ + count);
         construction_guard guard(ptr_at(len_));
+
         auto source = iterator_source<const_pointer>{src};
+
         construct_from(guard, source, count);
+
         len_ += count;
         guard.release();
     }
 
     void reallocate(size_type capacity) {
-        assert(capacity >= len_);
+        ALLOY_ASSERT(capacity >= len_);
         vector tmp(alloc_);
         tmp.allocate(capacity);
         tmp.append_relocate(data_, len_);
@@ -848,12 +984,16 @@ private:
 
     template<class Construct>
     auto grow_insert(size_type idx, size_type count, size_type capacity, Construct&& construct) -> iterator {
+        ALLOY_ASSERT(idx <= len_);
+        ALLOY_ASSERT(count <= max_capacity() - len_);
+        ALLOY_ASSERT(capacity >= len_ + count);
+
         vector tmp(alloc_);
         tmp.allocate(capacity);
 
         construction_guard inserted(tmp.ptr_at(idx));
         construct(inserted);
-        assert(inserted.len == count);
+        ALLOY_ASSERT(inserted.len == count);
 
         tmp.append_relocate(data_, idx);
         tmp.len_ += count;
@@ -880,6 +1020,9 @@ private:
     void resize_impl(size_type count, Construct&& construct) {
         if (count <= len_) {
             destroy_n(ptr_at(count), len_ - count);
+
+            asan_resize(len_, count);
+
             len_ = count;
             return;
         }
@@ -895,8 +1038,11 @@ private:
         if (count > cap_) {
             grow_insert(len_, extra, recommended_growth_capacity(count), construct_tail);
         } else {
+            asan_growth_guard annotation(*this, count);
             construction_guard guard(ptr_at(len_));
+
             construct_tail(guard);
+
             len_ = count;
             guard.release();
         }
@@ -914,8 +1060,11 @@ private:
                 construct_from(guard, source, count);
             });
         } else {
+            asan_growth_guard annotation(*this, required);
             construction_guard guard(ptr_at(len_));
+
             construct_from(guard, source, count);
+
             len_ = required;
             guard.release();
         }
@@ -928,15 +1077,17 @@ private:
             return ptr_at(idx);
         }
         if (required > cap_) {
-            return grow_insert(idx, count, recommended_growth_capacity(required), [&](construction_guard& guard) -> auto {
-                construct_from(guard, source, count);
-            });
+            return grow_insert(
+                idx, count, recommended_growth_capacity(required), [&](construction_guard& guard) -> auto {
+                    construct_from(guard, source, count);
+                });
         }
         if (idx == len_) {
             append_known(count, std::move(source));
             return ptr_at(idx);
         }
 
+        asan_growth_guard annotation(*this, required);
         const auto tail = len_ - idx;
         if constexpr (alloy::is_trivially_relocatable<value_type>) {
             auto* slot = data_ + idx;

@@ -1,5 +1,6 @@
 #pragma once
 #include "alloy/core/core.hpp"
+#include "alloy/core/assert.hpp"
 #include "alloy/core/compare.hpp"
 #include "alloy/core/lifetime.hpp"
 #include "alloy/core/hash.hpp"
@@ -8,7 +9,6 @@
 #include "alloy/alloc/allocation_guard.hpp"
 
 #include <bit>
-#include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -58,21 +58,25 @@ namespace details::hash_map {
         }
 
         void set(size_t pos, size_t hash) noexcept {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(!is_occupied(pos));
             meta_[pos] = reduced_hash(hash);
         }
 
         void set_sentinel() noexcept {
+            ALLOY_ASSERT(!is_occupied(group_size - 1));
             meta_[group_size - 1] = sentinel;
         }
 
         void reset(size_t pos) noexcept {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(is_occupied(pos));
+            ALLOY_ASSERT(!is_sentinel(pos));
             meta_[pos] = available;
         }
 
         [[nodiscard]] auto is_sentinel(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
             return meta_[pos] == sentinel;
         }
 
@@ -90,7 +94,7 @@ namespace details::hash_map {
         }
 
         [[nodiscard]] auto is_occupied(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
             return meta_[pos] != available;
         }
 
@@ -103,7 +107,7 @@ namespace details::hash_map {
         }
 
         [[nodiscard]] auto maybe_caused_overflow_pos(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
 
             const auto rh = meta_[pos];
 
@@ -142,21 +146,25 @@ namespace details::hash_map {
         }
 
         void set(size_t pos, size_t hash) noexcept {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(!is_occupied(pos));
             set_impl(pos, reduced_hash(hash));
         }
 
         void set_sentinel() noexcept {
+            ALLOY_ASSERT(!is_occupied(group_size - 1));
             set_impl(group_size - 1, sentinel);
         }
 
         void reset(size_t pos) noexcept {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(is_occupied(pos));
+            ALLOY_ASSERT(!is_sentinel(pos));
             set_impl(pos, available);
         }
 
         [[nodiscard]] auto is_sentinel(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
 
             const auto bit = uint64_t{1} << pos;
             const auto plane = plane_bits << pos;
@@ -183,7 +191,7 @@ namespace details::hash_map {
         }
 
         [[nodiscard]] auto is_occupied(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
 
             return ((m[0] | m[1]) & (plane_bits << pos)) != 0;
         }
@@ -201,7 +209,7 @@ namespace details::hash_map {
         }
 
         [[nodiscard]] auto maybe_caused_overflow_pos(size_t pos) const noexcept -> bool {
-            assert(pos < group_size);
+            ALLOY_ASSERT(pos < group_size);
 
             if (!is_occupied(pos) || is_sentinel(pos)) {
                 return false;
@@ -242,15 +250,15 @@ namespace details::hash_map {
                 return result;
             }();
 
-            assert(pos < group_size);
-            assert(nibble < patterns.size());
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(nibble < patterns.size());
 
             word = (word & ~(plane_bits << pos)) | (patterns[nibble] << pos);
         }
 
         void set_impl(size_t pos, size_t fingerprint) noexcept {
-            assert(pos < group_size);
-            assert(fingerprint < 256);
+            ALLOY_ASSERT(pos < group_size);
+            ALLOY_ASSERT(fingerprint < 256);
 
             set_impl(m[0], pos, fingerprint & 0xF);
             set_impl(m[1], pos, fingerprint >> 4);
@@ -267,7 +275,7 @@ namespace details::hash_map {
                 return result;
             }();
 
-            assert(fingerprint < 256);
+            ALLOY_ASSERT(fingerprint < 256);
 
             const auto x = ~((m[0] ^ patterns[fingerprint & 0xF]) | (m[1] ^ patterns[fingerprint >> 4]));
 
@@ -295,6 +303,9 @@ namespace details::hash_map {
         }
 
         constexpr auto next(size_t mask) noexcept -> bool {
+            ALLOY_ASSERT(std::has_single_bit(mask + 1));
+            ALLOY_ASSERT(pos <= mask);
+            ALLOY_ASSERT(step <= mask);
             ++step;
             pos = (pos + step) & mask;
 
@@ -412,6 +423,9 @@ public:
             , slot_(other.slot_) {}
 
         [[nodiscard]] auto operator*() const noexcept -> reference {
+            ALLOY_ASSERT(map_ != nullptr);
+            ALLOY_ASSERT(map_->is_live_slot(group_, slot_));
+
             auto& value = map_->data_[group_ * group_size + slot_];
             return {value.first, value.second};
         }
@@ -426,13 +440,15 @@ public:
         }
 
         auto operator++() noexcept -> basic_iterator& {
+            ALLOY_ASSERT(map_ != nullptr);
+            ALLOY_ASSERT(map_->is_live_slot(group_, slot_));
             advance();
             return *this;
         }
 
         auto operator++(int) noexcept -> basic_iterator {
             auto tmp = *this;
-            advance();
+            ++*this;
             return tmp;
         }
 
@@ -887,8 +903,8 @@ public:
     }
 
     auto erase(const_iterator pos) -> iterator {
-        assert(pos.map_ == this);
-        assert(pos != cend());
+        ALLOY_ASSERT(pos.map_ == this);
+        ALLOY_ASSERT(is_live_slot(pos.group_, pos.slot_));
 
         auto next = pos;
         ++next;
@@ -910,6 +926,11 @@ public:
     }
 
     auto erase(const_iterator first, const_iterator last) -> iterator {
+        ALLOY_ASSERT(first.map_ == this);
+        ALLOY_ASSERT(last.map_ == this);
+        ALLOY_ASSERT(first == cend() || is_live_slot(first.group_, first.slot_));
+        ALLOY_ASSERT(last == cend() || is_live_slot(last.group_, last.slot_));
+
         while (first != last) {
             first = erase(first);
         }
@@ -1100,6 +1121,9 @@ public:
                 auto next = it;
                 ++next;
                 auto* slot = data_ + loc.insert_group * group_size + loc.insert_slot;
+                ALLOY_ASSERT(loc.can_insert);
+                ALLOY_ASSERT(!loc.existing);
+                ALLOY_ASSERT(is_empty_slot(loc.insert_group, loc.insert_slot));
                 alloy::relocate_n(slot, alloy::addressof(value), 1);
                 commit_insert(loc);
                 src.recover_relocated(it);
@@ -1161,6 +1185,19 @@ private:
         prober first_unmarked{0};
     };
 
+    [[nodiscard]] auto is_valid_slot(size_type group, size_type slot) const noexcept -> bool {
+        return groups_ != nullptr && group <= group_mask_ && slot < group_size &&
+               (group != group_mask_ || slot != group_size - 1);
+    }
+
+    [[nodiscard]] auto is_live_slot(size_type group, size_type slot) const noexcept -> bool {
+        return is_valid_slot(group, slot) && groups_[group].is_occupied(slot) && !groups_[group].is_sentinel(slot);
+    }
+
+    [[nodiscard]] auto is_empty_slot(size_type group, size_type slot) const noexcept -> bool {
+        return is_valid_slot(group, slot) && !groups_[group].is_occupied(slot);
+    }
+
     template<class K>
     [[nodiscard]] auto hash_key(const K& key) const noexcept(noexcept(alloy::hashing::hash_key(hash_, key)))
         -> size_type {
@@ -1176,10 +1213,16 @@ private:
     }
 
     [[nodiscard]] auto position_for(size_type hash) const noexcept -> size_type {
+        ALLOY_ASSERT(groups_ != nullptr);
+        ALLOY_ASSERT(groups_size_index_ < std::numeric_limits<size_type>::digits);
+
         return (hash >> groups_size_index_) & group_mask_;
     }
 
     [[nodiscard]] auto match_really_occupied(size_type group) const noexcept -> int32_t {
+        ALLOY_ASSERT(groups_ != nullptr);
+        ALLOY_ASSERT(group <= group_mask_);
+
         auto mask = groups_[group].match_occupied();
 
         if (group == group_mask_) {
@@ -1223,7 +1266,9 @@ private:
     };
 
     [[nodiscard]] static constexpr auto layout_for(size_type ng) noexcept -> allocation_layout {
-        assert(ng != 0 && ng <= max_groups());
+        ALLOY_ASSERT(ng != 0 && ng <= max_groups());
+        ALLOY_ASSERT(std::has_single_bit(ng));
+
         constexpr auto padding = alignof(storage_type) - 1;
         const auto offset = (sizeof(group) * ng + padding) & ~padding;
         return {offset, offset + (ng * group_size - 1) * sizeof(storage_type)};
@@ -1243,7 +1288,12 @@ private:
     }
 
     void take_storage(hash_map& other) noexcept {
-        assert(!groups_ && !data_);
+        ALLOY_ASSERT(this != &other);
+        ALLOY_ASSERT(!groups_ && !data_);
+        ALLOY_ASSERT(len_ == 0);
+        ALLOY_ASSERT(max_len_ == 0);
+        ALLOY_ASSERT(allocators_compatible(other));
+
         groups_ = other.groups_;
         data_ = other.data_;
         group_mask_ = other.group_mask_;
@@ -1255,6 +1305,9 @@ private:
 
     void replace_with(hash_map& other) noexcept(nothrow_policy_swap || (std::is_nothrow_copy_assignable_v<Hash> &&
                                                                         std::is_nothrow_copy_assignable_v<KeyEqual>)) {
+        ALLOY_ASSERT(this != &other);
+        ALLOY_ASSERT(allocators_compatible(other));
+
         destroy_and_dealloc();
         if constexpr (nothrow_policy_swap) {
             using std::swap;
@@ -1279,6 +1332,9 @@ private:
     }
 
     void reset_metadata() noexcept {
+        ALLOY_ASSERT(len_ == 0);
+        ALLOY_ASSERT((groups_ == nullptr) == (data_ == nullptr));
+
         if (groups_ == nullptr) {
             return;
         }
@@ -1295,7 +1351,11 @@ private:
     }
 
     void allocate(size_type capacity) {
-        assert(!groups_ && !data_);
+        ALLOY_ASSERT(!groups_ && !data_);
+        ALLOY_ASSERT(len_ == 0);
+        ALLOY_ASSERT(max_len_ == 0);
+        ALLOY_ASSERT(group_mask_ == 0);
+        ALLOY_ASSERT(groups_size_index_ == 0);
 
         if (capacity == 0) {
             return;
@@ -1309,6 +1369,8 @@ private:
         if (!raw) [[unlikely]] {
             throw std::bad_alloc{};
         }
+
+        ALLOY_ASSERT(reinterpret_cast<uintptr_t>(raw) % storage_alignment == 0);
 
         auto* bytes = ::new (raw) std::byte[layout.bytes];
 
@@ -1328,6 +1390,8 @@ private:
     }
 
     void dealloc() noexcept {
+        ALLOY_ASSERT((groups_ == nullptr) == (data_ == nullptr));
+
         if (groups_) {
             const auto layout = layout_for(num_groups());
             alloc_.deallocate(groups_, layout.bytes, storage_alignment);
@@ -1339,7 +1403,14 @@ private:
     void transfer_layout_from(Other& other, Construct&& construct) noexcept(Nothrow) {
         if (!other.groups_)
             return;
-        assert(groups_ && num_groups() == other.num_groups() && len_ == 0);
+
+        ALLOY_ASSERT(this != &other);
+        ALLOY_ASSERT(groups_ != nullptr);
+        ALLOY_ASSERT(data_ != nullptr);
+        ALLOY_ASSERT(num_groups() == other.num_groups());
+        ALLOY_ASSERT(len_ == 0);
+        ALLOY_ASSERT(other.len_ <= load_limit(capacity_raw()));
+
         for (size_type g = 0; g <= group_mask_; ++g) {
             const auto occupied = static_cast<uint32_t>(other.match_really_occupied(g));
             auto remaining = occupied;
@@ -1349,6 +1420,8 @@ private:
             auto construct_group = [&] -> auto {
                 while (remaining) {
                     const auto idx = std::countr_zero(remaining);
+                    ALLOY_ASSERT(other.is_live_slot(g, idx));
+                    ALLOY_ASSERT(is_empty_slot(g, idx));
                     construct(dst + idx, src[idx]);
                     remaining &= remaining - 1;
                 }
@@ -1371,6 +1444,7 @@ private:
             len_ += std::popcount(occupied);
         }
         max_len_ = other.max_len_;
+        ALLOY_ASSERT(len_ == other.len_);
     }
 
     void copy_layout_from(const hash_map& other) {
@@ -1397,6 +1471,9 @@ private:
     }
 
     void destroy() noexcept {
+        ALLOY_ASSERT(len_ == 0 || groups_ != nullptr);
+        ALLOY_ASSERT((groups_ == nullptr) == (data_ == nullptr));
+
         if constexpr (std::is_trivially_destructible_v<storage_type>) {
             return;
         }
@@ -1410,9 +1487,8 @@ private:
 
             while (mask != 0) {
                 const auto idx = std::countr_zero(static_cast<uint32_t>(mask));
-
+                ALLOY_ASSERT(is_live_slot(g, idx));
                 alloy::destroy_at(data_ + g * group_size + idx);
-
                 mask &= mask - 1;
             }
         }
@@ -1424,9 +1500,9 @@ private:
     }
 
     void recover_slot(size_type group, size_type slot) noexcept {
-        assert(group <= group_mask_);
-        assert(slot < group_size);
-        assert(len_ != 0);
+        ALLOY_ASSERT(is_live_slot(group, slot));
+        ALLOY_ASSERT(len_ != 0);
+        ALLOY_ASSERT(len_ <= max_len_);
 
         auto& g = groups_[group];
 
@@ -1439,12 +1515,15 @@ private:
     }
 
     void recover_relocated(const_iterator it) noexcept {
-        assert(it.map_ == this && it != cend());
+        ALLOY_ASSERT(it.map_ == this);
+        ALLOY_ASSERT(is_live_slot(it.group_, it.slot_));
         recover_slot(it.group_, it.slot_);
     }
 
     void erase_impl(const locator& loc) noexcept {
-        assert(loc.ptr != nullptr);
+        ALLOY_ASSERT(is_live_slot(loc.group, loc.slot));
+        ALLOY_ASSERT(loc.ptr == data_ + loc.group * group_size + loc.slot);
+        ALLOY_ASSERT(len_ != 0);
 
         alloy::destroy_at(loc.ptr);
         recover_slot(loc.group, loc.slot);
@@ -1466,8 +1545,10 @@ private:
 
     template<class... Args>
     auto finish_insert(const insert_location& loc, Args&&... args) -> std::pair<iterator, bool> {
-        assert(loc.can_insert);
-        assert(!loc.existing);
+        ALLOY_ASSERT(loc.can_insert);
+        ALLOY_ASSERT(!loc.existing);
+        ALLOY_ASSERT(len_ < max_len_);
+        ALLOY_ASSERT(is_empty_slot(loc.insert_group, loc.insert_slot));
 
         auto* slot = data_ + loc.insert_group * group_size + loc.insert_slot;
 
@@ -1476,10 +1557,18 @@ private:
     }
 
     auto commit_insert(const insert_location& loc) noexcept -> std::pair<iterator, bool> {
+        ALLOY_ASSERT(loc.can_insert);
+        ALLOY_ASSERT(!loc.existing);
+        ALLOY_ASSERT(len_ < max_len_);
+        ALLOY_ASSERT(is_empty_slot(loc.insert_group, loc.insert_slot));
+
         if (loc.needs_overflow) {
             for (auto p = loc.first_unmarked; p.get() != loc.insert_group;) {
+                ALLOY_ASSERT(p.get() <= group_mask_);
                 groups_[p.get()].mark_overflow(loc.hash);
-                p.next(group_mask_);
+                const auto advanced = p.next(group_mask_);
+                ALLOY_ASSERT(advanced);
+                (void)advanced;
             }
         }
         groups_[loc.insert_group].set(loc.insert_slot, loc.hash);
@@ -1561,6 +1650,7 @@ private:
 
                 do {
                     const auto idx = std::countr_zero(static_cast<uint32_t>(mask));
+                    ALLOY_ASSERT(is_live_slot(pos, idx));
 
                     if (std::as_const(eq_)(std::as_const(base[idx].first), key)) {
                         return {pos, static_cast<uint32_t>(idx), base + idx};
@@ -1578,6 +1668,10 @@ private:
 
     template<class K>
     [[nodiscard]] auto insert_impl(const K& key, size_type h) -> insert_location {
+        ALLOY_ASSERT(groups_ != nullptr);
+        ALLOY_ASSERT(data_ != nullptr);
+        ALLOY_ASSERT(len_ < max_len_);
+
         const auto pos0 = position_for(h);
 
         insert_location result;
@@ -1595,6 +1689,7 @@ private:
 
                 do {
                     const auto idx = std::countr_zero(static_cast<uint32_t>(mask));
+                    ALLOY_ASSERT(is_live_slot(pos, idx));
 
                     if (std::as_const(eq_)(std::as_const(base[idx].first), key)) {
                         result.existing = {pos, static_cast<uint32_t>(idx), base + idx};
@@ -1622,10 +1717,12 @@ private:
                 check_existing = false;
             }
             if (result.can_insert && !check_existing) {
+                ALLOY_ASSERT(is_empty_slot(result.insert_group, result.insert_slot));
                 return result;
             }
             if (!p.next(group_mask_)) {
-                assert(result.can_insert);
+                ALLOY_ASSERT(result.can_insert);
+                ALLOY_ASSERT(is_empty_slot(result.insert_group, result.insert_slot));
                 return result;
             }
         }
@@ -1633,12 +1730,17 @@ private:
 
     template<class Construct>
     auto insert_unique_with(size_type h, Construct&& construct) -> locator {
+        ALLOY_ASSERT(groups_ != nullptr);
+        ALLOY_ASSERT(data_ != nullptr);
+        ALLOY_ASSERT(len_ < max_len_);
+
         for (prober p(position_for(h));;) {
             const auto pos = p.get();
             auto& g = groups_[pos];
             if (const auto available = g.match_available(); available) {
                 const auto idx = static_cast<uint32_t>(std::countr_zero(static_cast<uint32_t>(available)));
                 auto* slot = data_ + pos * group_size + idx;
+                ALLOY_ASSERT(is_empty_slot(pos, idx));
                 construct(slot);
                 g.set(idx, h);
                 ++len_;
@@ -1663,6 +1765,7 @@ private:
             auto mask = match_really_occupied(g);
             while (mask != 0) {
                 const auto idx = std::countr_zero(static_cast<uint32_t>(mask));
+                ALLOY_ASSERT(is_live_slot(g, idx));
                 f(data_[g * group_size + idx]);
                 mask &= mask - 1;
             }
@@ -1670,7 +1773,9 @@ private:
     }
 
     [[nodiscard]] auto storage_at(const_iterator it) noexcept -> storage_type& {
-        assert(it.map_ == this && it != cend());
+        ALLOY_ASSERT(it.map_ == this);
+        ALLOY_ASSERT(is_live_slot(it.group_, it.slot_));
+
         return data_[it.group_ * group_size + it.slot_];
     }
 
@@ -1693,6 +1798,12 @@ private:
         if (len_ == 0) {
             return;
         }
+
+        ALLOY_ASSERT(this != &target);
+        ALLOY_ASSERT(target.groups_ != nullptr);
+        ALLOY_ASSERT(target.len_ <= target.max_len_);
+        ALLOY_ASSERT(len_ <= target.max_len_ - target.len_);
+        [[maybe_unused]] const auto expected_size = target.len_ + len_;
 
         constexpr bool raw_relocation = alloy::is_trivially_relocatable<storage_type>;
         constexpr bool safe_transfer = raw_relocation || details::hash_map::nothrow_transfer<Key, Val>;
@@ -1744,6 +1855,7 @@ private:
         if constexpr (raw_relocation) {
             len_ = 0;
         }
+        ALLOY_ASSERT(target.len_ == expected_size);
     }
 };
 

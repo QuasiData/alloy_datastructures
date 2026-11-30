@@ -35,8 +35,11 @@ add_library(alloy_datastructures STATIC src/vector.cpp include/alloy/datastructu
 add_library(alloy::datastructures ALIAS alloy_datastructures)
 target_compile_features(alloy_datastructures PUBLIC cxx_std_23)
 set_target_properties(alloy_datastructures PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
-target_include_directories(alloy_datastructures PUBLIC
+target_include_directories(alloy_datastructures 
+    PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(alloy_datastructures PUBLIC alloy::core alloy::alloc PRIVATE alloy_datastructures_compile_options)
 
